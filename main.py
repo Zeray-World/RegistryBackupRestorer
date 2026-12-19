@@ -34,7 +34,7 @@ from tkinter import messagebox, simpledialog, ttk
 
 APP_NAME = "注册表备份恢复器"
 APP_VERSION = "1.1.1"
-REPO_URL = "XXX"  # 上传 GitHub 后替换为仓库链接
+REPO_URL = "https://github.com/Zeray-World/RegistryBackupRestorer"
 APP_TITLE = f"{APP_NAME} --Zeray制作 求求star! 链接:{REPO_URL}"
 PLACEHOLDER_TEXT = "搜索功能名称或标签…"
 
@@ -1350,7 +1350,7 @@ class App:
         self.search_entry = tk.Entry(
             search_wrap, textvariable=self.search_var, font=self.F(11),
             bg=COLORS["card"], fg=COLORS["muted"], relief="flat", bd=0,
-            width=32, insertbackground=COLORS["text"],
+            width=28, insertbackground=COLORS["text"],
         )
         self.search_entry.pack(side="left", padx=(0, 14), pady=9)
         search_btn.bind("<Button-1>", lambda e: self._focus_search())
@@ -1361,9 +1361,9 @@ class App:
         self.search_entry.bind("<Escape>", self._search_escape)
 
         brand = tk.Frame(top, bg=bg)
-        brand.pack(side="right")
+        brand.pack(side="right", padx=(20, 0))
         brand_title = tk.Label(
-            brand, text=APP_TITLE, font=self.F(11, "bold"), bg=bg, fg=COLORS["text"],
+            brand, text=APP_TITLE, font=self.F(10, "bold"), bg=bg, fg=COLORS["text"],
             anchor="e", justify="right", wraplength=520,
         )
         brand_title.pack(anchor="e")
@@ -1374,7 +1374,7 @@ class App:
 
         def on_top_resize(event, lbl=brand_title):
             try:
-                lbl.configure(wraplength=max(200, event.width - 330))
+                lbl.configure(wraplength=max(200, event.width - 380))
             except tk.TclError:
                 pass
 
