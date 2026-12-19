@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import webbrowser
 from pathlib import Path
 
 try:
@@ -1306,6 +1307,13 @@ class App:
             except tk.TclError:
                 pass
 
+    def _open_repo_link(self):
+        if REPO_URL and REPO_URL != "XXX":
+            try:
+                webbrowser.open(REPO_URL)
+            except Exception:
+                pass
+
     def on_close(self):
         if self.busy:
             messagebox.showinfo("请稍候", "正在执行注册表操作，请等操作完成后再关闭窗口。", parent=self.root)
@@ -1362,19 +1370,38 @@ class App:
 
         brand = tk.Frame(top, bg=bg)
         brand.pack(side="right", padx=(20, 0))
-        brand_title = tk.Label(
-            brand, text=APP_TITLE, font=self.F(10, "bold"), bg=bg, fg=COLORS["text"],
-            anchor="e", justify="right", wraplength=520,
+        prefix_lbl = tk.Label(
+            brand, text=f"{APP_NAME} --Zeray制作 求求star! 链接:", font=self.F(10, "bold"),
+            bg=bg, fg=COLORS["text"],
         )
-        brand_title.pack(anchor="e")
-        tk.Label(
+        prefix_lbl.grid(row=0, column=0, sticky="e")
+        link_lbl = tk.Label(
+            brand, text=REPO_URL, font=self.F(10, "bold"), bg=bg, fg=COLORS["primary"],
+            cursor="hand2",
+        )
+        link_lbl.grid(row=0, column=1, sticky="w")
+        link_lbl.bind("<Button-1>", lambda e: self._open_repo_link())
+        link_lbl.bind("<Enter>", lambda e: link_lbl.configure(fg=COLORS["primary_dark"]))
+        link_lbl.bind("<Leave>", lambda e: link_lbl.configure(fg=COLORS["primary"]))
+        sub_lbl = tk.Label(
             brand, text=f"共 {len(CATEGORIES)} 个备份分类 · v{APP_VERSION}", font=self.F(9),
             bg=bg, fg=COLORS["sub"],
-        ).pack(anchor="e", pady=(2, 0))
+        )
+        sub_lbl.grid(row=1, column=0, columnspan=2, sticky="e", pady=(2, 0))
+        brand_state = {"narrow": None}
 
-        def on_top_resize(event, lbl=brand_title):
+        def on_top_resize(event):
+            narrow = event.width < 1010
+            if brand_state["narrow"] == narrow:
+                return
+            brand_state["narrow"] = narrow
             try:
-                lbl.configure(wraplength=max(200, event.width - 380))
+                if narrow:
+                    link_lbl.grid_configure(row=1, column=0, sticky="e")
+                    sub_lbl.grid_configure(row=2, column=0, columnspan=1)
+                else:
+                    link_lbl.grid_configure(row=0, column=1, sticky="w")
+                    sub_lbl.grid_configure(row=1, column=0, columnspan=2)
             except tk.TclError:
                 pass
 
