@@ -708,29 +708,58 @@ def restore_requires_admin(replace_keys: list, backup_file: Path) -> bool:
     return "\\userchoice]" in text.lower()
 
 
+def _is_missing_key_error(text: str) -> bool:
+    """判断 reg delete 的非零返回是否仅因为目标键本来就不存在。"""
+    t = (text or "").lower()
+    return (
+        ("unable to find" in t and "registry" in t)
+        or ("not found" in t and "registry" in t)
+        or ("找不到" in t and "注册表" in t)
+        or ("不存在" in t and "注册表" in t)
+    )
+
+
 def run_elevated_restore_job(job_path: str) -> int:
     """由管理员权限的进程执行：删除 replace_keys → 导入备份；失败时导入回滚备份。
-    结果写入 job["result"]，返回 0 表示导入成功。"""
+    任一待替换键删除失败即停止，绝不继续合并导入；结果写入 job["result"]。"""
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
     logs = []
+    delete_failed = False
+    delete_code = -1
     for key in job.get("replace_keys", []):
-        code, _out, err = run_reg(["delete", key, "/f"], timeout=60)
-        logs.append(f"delete {key} -> {code} {err.strip()}")
-    code, out, err = run_reg(["import", job["backup"]], timeout=180)
-    logs.append(f"import -> {code} {(err or out).strip()}")
-    import_rc = code
+        code, out, err = run_reg(["delete", key, "/f"], timeout=60)
+        logs.append(f"delete {key} -> {code} {(err or out).strip()}")
+        if code != 0 and not _is_missing_key_error(f"{out}\n{err}"):
+            delete_failed = True
+            delete_code = code
+            logs.append("delete failed -> 已中止，未执行备份导入")
+            break
+
+    import_rc = -1
+    if not delete_failed:
+        code, out, err = run_reg(["import", job["backup"]], timeout=180)
+        logs.append(f"import -> {code} {(err or out).strip()}")
+        import_rc = code
+    else:
+        import_rc = delete_code or 1
+
     rollback_rc = -1
     rollback = job.get("rollback")
-    if code != 0 and rollback and Path(rollback).exists():
+    if import_rc != 0 and rollback and Path(rollback).exists():
         rcode, rout, rerr = run_reg(["import", rollback], timeout=180)
         rollback_rc = rcode
         logs.append(f"rollback -> {rcode} {(rerr or rout).strip()}")
-    result = {"import_rc": import_rc, "rollback_rc": rollback_rc, "log": "\n".join(logs)}
+    result = {
+        "import_rc": import_rc,
+        "rollback_rc": rollback_rc,
+        "delete_failed": delete_failed,
+        "log": "\n".join(logs),
+    }
     try:
         Path(job["result"]).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
-    return 0 if import_rc == 0 else 1
+    return 0 if (import_rc == 0 and not delete_failed) else 1
 
 
 def _elevated_restore(replace_keys: list, backup_file: Path, rollback_file):
@@ -773,8 +802,9 @@ def _elevated_restore(replace_keys: list, backup_file: Path, rollback_file):
             return "launch_failed", f"读取管理员执行结果失败：{exc}"
         import_rc = data.get("import_rc", -1)
         rollback_rc = data.get("rollback_rc", -1)
+        delete_failed = bool(data.get("delete_failed", False))
         log_text = data.get("log", "")
-        if import_rc == 0:
+        if import_rc == 0 and not delete_failed:
             return "ok", log_text
         if rollback_file:
             if rollback_rc == 0:
@@ -785,8 +815,34 @@ def _elevated_restore(replace_keys: list, backup_file: Path, rollback_file):
         shutil.rmtree(td_path, ignore_errors=True)
 
 
+_HIVE_ALIASES = {
+    "hkey_current_user": "hkcu",
+    "hkey_local_machine": "hklm",
+    "hkey_classes_root": "hkcr",
+    "hkey_users": "hku",
+    "hkey_current_config": "hkcc",
+}
+
+
+def _reg_section_keys(backup_file: Path) -> set:
+    """读取 .reg 实际包含的顶层键路径（统一为 hkcu/hklm 等短前缀的小写形式）。"""
+    found = set()
+    try:
+        text = _decode_reg(Path(backup_file).read_bytes())
+    except Exception:
+        return found
+    for raw in re.findall(r"(?m)^\s*\[([^\]]+)\]\s*$", text):
+        path = raw.strip()
+        if path.startswith("-"):
+            continue
+        hive, sep, rest = path.partition("\\")
+        hive_short = _HIVE_ALIASES.get(hive.lower(), hive.lower())
+        found.add((hive_short + sep + rest).lower() if sep else hive_short)
+    return found
+
+
 def restore_backup(cat: dict, backup_file: Path):
-    """把备份文件导入注册表；导入前自动创建当前状态的备份。返回自动备份记录（或 None）。"""
+    """把备份文件导入注册表；恢复前自动备份必须完整成功，删除失败绝不合并导入。"""
     backup_file = Path(backup_file)
     if not backup_file.exists():
         raise RestoreError(f"备份文件不存在：{backup_file}")
@@ -799,18 +855,52 @@ def restore_backup(cat: dict, backup_file: Path):
         raise RestoreError("备份文件格式不正确（缺少 Windows Registry Editor 文件头）。")
 
     meta = load_backup_meta(backup_file)
+    sections = _reg_section_keys(backup_file)
+    included = meta.get("included_keys")
+    included_set = ({str(p).lower() for p in included}
+                    if isinstance(included, list) else None)
+
     if "replace_keys" in meta:
-        replace_keys = list(meta.get("replace_keys") or [])
+        candidates = [str(p) for p in (meta.get("replace_keys") or [])]
     else:
-        replace_keys = [e["path"] for e in (cat.get("keys") or []) if isinstance(e, dict) and e.get("replace")]
+        # 缺失或损坏 JSON 时只按 .reg 里真实存在的段落匹配分类中的整键替换项
+        configured = [e["path"] for e in (cat.get("keys") or [])
+                      if isinstance(e, dict) and e.get("replace")]
+        candidates = configured
+
+    def _short_path(p: str) -> str:
+        hive, sep, rest = p.partition("\\")
+        return (_HIVE_ALIASES.get(hive.lower(), hive.lower()) + sep + rest).lower()
+
+    replace_keys = []
+    for p in candidates:
+        sp = _short_path(p)
+        if sections and sp not in sections:
+            continue
+        if included_set is not None and p.lower() not in included_set:
+            continue
+        replace_keys.append(p)
 
     # 1. 恢复前自动备份当前状态（备份范围与本次要恢复的项保持一致）
     auto = None
+    auto_keys = [{"path": p, "replace": True} for p in replace_keys] if replace_keys else None
     try:
-        auto_keys = [{"path": p, "replace": True} for p in replace_keys] if replace_keys else None
         auto = create_backup(cat, note="恢复前自动备份", keys=auto_keys)
-    except Exception:
+    except Exception as exc:
+        if replace_keys:
+            raise RestoreError(
+                f"恢复前自动备份失败，已取消恢复（未删除或修改任何当前设置）：{exc}"
+            ) from exc
         auto = None
+
+    if replace_keys:
+        skipped = list(auto.get("skipped_keys") or []) if isinstance(auto, dict) else []
+        if not isinstance(auto, dict) or not auto.get("file") or skipped:
+            detail = "、".join(str(p) for p in skipped)
+            raise RestoreError(
+                "恢复前自动备份不完整（部分待替换项导出失败），已取消恢复，未删除任何当前设置。"
+                + (f"\n未备份成功的项：{detail}" if detail else "")
+            )
 
     # 2. 受 Windows 保护的 UserChoice 项无法用普通权限写入：弹 UAC 交由管理员进程一次性完成
     if restore_requires_admin(replace_keys, backup_file) and not is_elevated():
@@ -823,19 +913,39 @@ def restore_backup(cat: dict, backup_file: Path):
         if status == "timeout":
             raise RestoreError("等待管理员操作超时，请确认 UAC 提示后再试。")
         if status == "rolled_back":
-            raise RestoreError("注册表导入失败，已自动用恢复前的备份回滚到恢复前的状态。" + (f"\n{detail}" if detail else ""))
+            raise RestoreError("恢复未完成，已自动用恢复前的备份回滚到恢复前的状态。" + (f"\n{detail}" if detail else ""))
         if status == "rollback_failed":
             raise RestoreError(
-                "注册表导入失败，且自动回滚失败，请到「备份」分页手动恢复刚才的「恢复前自动备份」。"
+                "恢复未完成且自动回滚失败，请到「备份」分页手动恢复刚才的「恢复前自动备份」。"
                 + (f"\n{detail}" if detail else "")
             )
         if status == "failed":
-            raise RestoreError(f"注册表导入失败：{detail}" if detail else "注册表导入失败。")
+            raise RestoreError(f"恢复失败：{detail}" if detail else "恢复失败。")
         raise RestoreError(f"无法以管理员权限执行恢复：{detail or status}")
 
-    # 3. 删除需要整体还原的注册表项（避免旧值残留）
+    # 3. 删除需要整体还原的注册表项（避免旧值残留）；删除失败立即中止
+    deleted_any = False
+    failed_key = None
+    failed_detail = ""
     for key in replace_keys:
-        run_reg(["delete", key, "/f"], timeout=60)
+        code, out, err = run_reg(["delete", key, "/f"], timeout=60)
+        if code != 0 and not _is_missing_key_error(f"{out}\n{err}"):
+            failed_key = key
+            failed_detail = (err or out or "").strip() or f"返回码 {code}"
+            break
+        if code == 0:
+            deleted_any = True
+
+    if failed_key is not None:
+        rollback_msg = ""
+        if deleted_any and auto is not None and auto.get("file"):
+            rcode, _o, _r = run_reg(["import", str(auto["file"])], timeout=120)
+            rollback_msg = ("已自动用恢复前的备份回滚到恢复前的状态。" if rcode == 0
+                            else "自动回滚失败，请手动恢复刚才的「恢复前自动备份」。")
+        raise RestoreError(
+            f"删除待替换的注册表项失败，已中止恢复且未合并导入备份：{failed_key}（{failed_detail}）。"
+            + (f"\n{rollback_msg}" if rollback_msg else "")
+        )
 
     # 4. 导入备份文件
     code, out, err = run_reg(["import", str(backup_file)], timeout=120)
