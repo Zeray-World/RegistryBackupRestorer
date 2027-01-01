@@ -594,8 +594,12 @@ def list_backups(cat: dict) -> list:
     return records
 
 
-def create_backup(cat: dict, note: str = "", name: str = "", keys=None) -> dict:
-    """导出指定（或微调解析出的）注册表项，合并写入 backups/<分类>/<时间>.reg。"""
+def create_backup(cat: dict, note: str = "", name: str = "", keys=None, allow_missing=False):
+    """导出指定（或微调解析出的）注册表项，合并写入 backups/<分类>/<时间>.reg。
+
+    allow_missing=True 仅用于恢复前自动备份：已确认不存在的键记入 missing_keys 而非失败；
+    其它导出失败（如权限不足、现存键无法导出）仍记入 skipped_keys。所有待备份键均不存在时返回 None。
+    """
     key_entries = list(keys) if keys is not None else resolve_backup_keys(cat)
     if not key_entries:
         raise BackupError("没有可备份的项目：请先在「微调备份」中至少勾选一项。")
@@ -612,6 +616,7 @@ def create_backup(cat: dict, note: str = "", name: str = "", keys=None) -> dict:
     sections = []
     included = []
     skipped = []
+    missing = []
     replace_list = []
 
     with tempfile.TemporaryDirectory(prefix="regbackup_") as td:
@@ -623,9 +628,14 @@ def create_backup(cat: dict, note: str = "", name: str = "", keys=None) -> dict:
                 key_path = entry
                 replace_flag = False
             tmp_export = os.path.join(td, f"export_{i}.reg")
-            code, _out, _err = run_reg(["export", key_path, tmp_export, "/y"], timeout=60)
+            code, out, err = run_reg(["export", key_path, tmp_export, "/y"], timeout=60)
             if code != 0 or not os.path.exists(tmp_export):
-                skipped.append(key_path)
+                if allow_missing and (
+                    code != 0 and _is_missing_key_error(f"{out}\n{err}")
+                ):
+                    missing.append(key_path)
+                else:
+                    skipped.append(key_path)
                 continue
             try:
                 text = _decode_reg(Path(tmp_export).read_bytes())
@@ -642,6 +652,8 @@ def create_backup(cat: dict, note: str = "", name: str = "", keys=None) -> dict:
                 replace_list.append(key_path)
 
     if not sections:
+        if allow_missing and missing and not skipped:
+            return None
         raise BackupError("未找到可备份的注册表项。\n可能当前系统中不存在这些项，或没有访问权限。")
 
     merged = REG_HEADER + "\r\n\r\n" + "\r\n\r\n".join(sections) + "\r\n"
@@ -660,6 +672,7 @@ def create_backup(cat: dict, note: str = "", name: str = "", keys=None) -> dict:
         "size": out_file.stat().st_size,
         "included_keys": included,
         "skipped_keys": skipped,
+        "missing_keys": missing,
         "replace_keys": replace_list,
     }
     _meta_path(out_file).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -671,6 +684,7 @@ def create_backup(cat: dict, note: str = "", name: str = "", keys=None) -> dict:
         "size": meta["size"],
         "included_keys": included,
         "skipped_keys": skipped,
+        "missing_keys": missing,
         "note": note,
         "name": meta["name"],
         "has_meta": True,
@@ -719,8 +733,26 @@ def _is_missing_key_error(text: str) -> bool:
     )
 
 
+def _rollback_to_pre_restore(rollback_file, absent_keys):
+    """回滚到恢复前状态：导入恢复前备份（若有），并删除恢复前不存在但可能已部分导入的键。
+    返回 (ok, detail)。"""
+    ok = True
+    details = []
+    if rollback_file and Path(rollback_file).exists():
+        rcode, rout, rerr = run_reg(["import", str(rollback_file)], timeout=180)
+        if rcode != 0:
+            ok = False
+            details.append((rerr or rout or "").strip() or f"import rc={rcode}")
+    for key in absent_keys or []:
+        dcode, dout, derr = run_reg(["delete", key, "/f"], timeout=60)
+        if dcode != 0 and not _is_missing_key_error(f"{dout}\n{derr}"):
+            ok = False
+            details.append(f"删除原本不存在的键 {key} 失败：{(derr or dout or '').strip()}")
+    return ok, "; ".join(details)
+
+
 def run_elevated_restore_job(job_path: str) -> int:
-    """由管理员权限的进程执行：删除 replace_keys → 导入备份；失败时导入回滚备份。
+    """由管理员权限的进程执行：删除 replace_keys → 导入备份；失败时回滚到恢复前状态。
     任一待替换键删除失败即停止，绝不继续合并导入；结果写入 job["result"]。"""
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
     logs = []
@@ -744,14 +776,17 @@ def run_elevated_restore_job(job_path: str) -> int:
         import_rc = delete_code or 1
 
     rollback_rc = -1
+    rollback_ok = False
     rollback = job.get("rollback")
-    if import_rc != 0 and rollback and Path(rollback).exists():
-        rcode, rout, rerr = run_reg(["import", rollback], timeout=180)
-        rollback_rc = rcode
-        logs.append(f"rollback -> {rcode} {(rerr or rout).strip()}")
+    absent_keys = job.get("absent_keys") or []
+    if import_rc != 0 and (rollback or absent_keys):
+        rollback_ok, rb_detail = _rollback_to_pre_restore(rollback, absent_keys)
+        rollback_rc = 0 if rollback_ok else 1
+        logs.append(f"rollback -> ok={rollback_ok} {rb_detail}".strip())
     result = {
         "import_rc": import_rc,
         "rollback_rc": rollback_rc,
+        "rollback_ok": rollback_ok,
         "delete_failed": delete_failed,
         "log": "\n".join(logs),
     }
@@ -762,7 +797,7 @@ def run_elevated_restore_job(job_path: str) -> int:
     return 0 if (import_rc == 0 and not delete_failed) else 1
 
 
-def _elevated_restore(replace_keys: list, backup_file: Path, rollback_file):
+def _elevated_restore(replace_keys: list, backup_file: Path, rollback_file, absent_keys=None):
     """弹出 UAC，以管理员权限完成「删除旧项 → 导入 → 失败时同进程回滚」。
     返回 (status, log_text)：status 为 ok / rolled_back / rollback_failed / failed / cancelled / timeout / launch_failed。"""
     td_path = Path(tempfile.mkdtemp(prefix="regbackup_elev_"))
@@ -773,6 +808,7 @@ def _elevated_restore(replace_keys: list, backup_file: Path, rollback_file):
             "replace_keys": list(replace_keys),
             "backup": str(backup_file),
             "rollback": str(rollback_file) if rollback_file else "",
+            "absent_keys": list(absent_keys or []),
             "result": str(result_file),
         }
         job_file.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
@@ -806,8 +842,9 @@ def _elevated_restore(replace_keys: list, backup_file: Path, rollback_file):
         log_text = data.get("log", "")
         if import_rc == 0 and not delete_failed:
             return "ok", log_text
-        if rollback_file:
-            if rollback_rc == 0:
+        if rollback_file or job.get("absent_keys"):
+            rollback_ok = data.get("rollback_ok", rollback_rc == 0)
+            if rollback_ok and rollback_rc == 0:
                 return "rolled_back", log_text
             return "rollback_failed", log_text
         return "failed", log_text
@@ -881,11 +918,12 @@ def restore_backup(cat: dict, backup_file: Path):
             continue
         replace_keys.append(p)
 
-    # 1. 恢复前自动备份当前状态（备份范围与本次要恢复的项保持一致）
+    # 1. 恢复前自动备份当前状态（备份范围与本次要恢复的项保持一致）。
+    #    已不存在的键本身就是恢复目标，缺失不等于备份失败；只有现存键导出失败才中止。
     auto = None
     auto_keys = [{"path": p, "replace": True} for p in replace_keys] if replace_keys else None
     try:
-        auto = create_backup(cat, note="恢复前自动备份", keys=auto_keys)
+        auto = create_backup(cat, note="恢复前自动备份", keys=auto_keys, allow_missing=bool(replace_keys))
     except Exception as exc:
         if replace_keys:
             raise RestoreError(
@@ -893,18 +931,23 @@ def restore_backup(cat: dict, backup_file: Path):
             ) from exc
         auto = None
 
-    if replace_keys:
-        skipped = list(auto.get("skipped_keys") or []) if isinstance(auto, dict) else []
-        if not isinstance(auto, dict) or not auto.get("file") or skipped:
-            detail = "、".join(str(p) for p in skipped)
-            raise RestoreError(
-                "恢复前自动备份不完整（部分待替换项导出失败），已取消恢复，未删除任何当前设置。"
-                + (f"\n未备份成功的项：{detail}" if detail else "")
-            )
+    skipped = list(auto.get("skipped_keys") or []) if isinstance(auto, dict) else []
+    if replace_keys and auto is not None and (
+        not isinstance(auto, dict) or not auto.get("file") or skipped
+    ):
+        detail = "、".join(str(p) for p in skipped)
+        raise RestoreError(
+            "恢复前自动备份不完整（部分现存待替换项导出失败），已取消恢复，未删除任何当前设置。"
+            + (f"\n未备份成功的项：{detail}" if detail else "")
+        )
+    absent_before = (list(auto.get("missing_keys") or []) if isinstance(auto, dict)
+                     else (list(replace_keys) if auto is None else []))
 
     # 2. 受 Windows 保护的 UserChoice 项无法用普通权限写入：弹 UAC 交由管理员进程一次性完成
     if restore_requires_admin(replace_keys, backup_file) and not is_elevated():
-        status, log_text = _elevated_restore(replace_keys, backup_file, auto["file"] if auto else None)
+        status, log_text = _elevated_restore(
+            replace_keys, backup_file, auto.get("file") if auto else None, absent_before
+        )
         detail = (log_text or "").strip()
         if status == "ok":
             return auto
@@ -936,11 +979,12 @@ def restore_backup(cat: dict, backup_file: Path):
         if code == 0:
             deleted_any = True
 
+    rollback_file = auto.get("file") if auto else None
     if failed_key is not None:
         rollback_msg = ""
-        if deleted_any and auto is not None and auto.get("file"):
-            rcode, _o, _r = run_reg(["import", str(auto["file"])], timeout=120)
-            rollback_msg = ("已自动用恢复前的备份回滚到恢复前的状态。" if rcode == 0
+        if deleted_any and (rollback_file or absent_before):
+            rb_ok, _rb_detail = _rollback_to_pre_restore(rollback_file, absent_before)
+            rollback_msg = ("已自动用恢复前的备份回滚到恢复前的状态。" if rb_ok
                             else "自动回滚失败，请手动恢复刚才的「恢复前自动备份」。")
         raise RestoreError(
             f"删除待替换的注册表项失败，已中止恢复且未合并导入备份：{failed_key}（{failed_detail}）。"
@@ -952,9 +996,9 @@ def restore_backup(cat: dict, backup_file: Path):
     if code != 0:
         detail = (err or out or "").strip() or f"返回码 {code}"
         rollback_msg = ""
-        if auto is not None:
-            rcode, _o, _r = run_reg(["import", str(auto["file"])], timeout=120)
-            if rcode == 0:
+        if rollback_file or absent_before:
+            rb_ok, _rb_detail = _rollback_to_pre_restore(rollback_file, absent_before)
+            if rb_ok:
                 rollback_msg = "已自动用恢复前的备份回滚到恢复前的状态。"
             else:
                 rollback_msg = "自动回滚失败，请到「备份」分页手动恢复刚才的「恢复前自动备份」。"
@@ -2647,12 +2691,21 @@ def run_selftest() -> bool:
         "tunable": [{"root": test_key, "title": "测试子项"}],
         "restart_explorer": False,
     }
+    extra_k1 = r"HKCU\Software\RegBackupTool_SelfTest_K1"
+    extra_k2 = r"HKCU\Software\RegBackupTool_SelfTest_K2"
+    cat_b = dict(test_cat, id="_selftest_b", keys=[
+        {"path": extra_k1, "replace": True},
+        {"path": extra_k2, "replace": True},
+    ])
     ok = False
     test_dir = get_category_dir(test_cat)
     tun_dir = get_category_dir(tun_cat)
+    b_dir = get_category_dir(cat_b)
     try:
         run_reg(["delete", test_key, "/f"])
-        for d in (test_dir, tun_dir):
+        run_reg(["delete", extra_k1, "/f"])
+        run_reg(["delete", extra_k2, "/f"])
+        for d in (test_dir, tun_dir, b_dir):
             if d.exists():
                 shutil.rmtree(d, ignore_errors=True)
 
@@ -2678,6 +2731,28 @@ def run_selftest() -> bool:
         assert auto is not None and auto["file"].exists(), "恢复前自动备份未生成"
         _code, out, _err = run_reg(["query", test_key, "/v", "value"])
         assert "hello-1" in out, f"恢复失败，当前值：{out}"
+
+        # 4b. 整键当前已不存在时也能从有效备份恢复（恢复前备份无需导出已缺失的键）
+        code, _out, _err = run_reg(["delete", test_key, "/f"])
+        assert code == 0, "预删测试键失败"
+        auto_miss = restore_backup(test_cat, b1["file"])
+        assert auto_miss is None, "全部待替换键原先不存在时不应产生恢复前备份文件"
+        _code, out, _err = run_reg(["query", test_key, "/v", "value"])
+        assert "hello-1" in out, f"缺失整键未能从备份恢复：{out}"
+
+        # 4c. 多键分类只缺一键：现存键正常做恢复前备份，缺失键直接重建
+        run_reg(["add", extra_k1, "/v", "v", "/t", "REG_SZ", "/d", "k1-a", "/f"])
+        run_reg(["add", extra_k2, "/v", "v", "/t", "REG_SZ", "/d", "k2-a", "/f"])
+        b_multi = create_backup(cat_b, name="双键备份")
+        run_reg(["delete", extra_k2, "/f"])
+        run_reg(["add", extra_k1, "/v", "v", "/t", "REG_SZ", "/d", "k1-b", "/f"])
+        auto_b = restore_backup(cat_b, b_multi["file"])
+        assert isinstance(auto_b, dict) and auto_b["file"].exists(), "部分缺失时仍应为现存键生成恢复前备份"
+        assert extra_k2 in (auto_b.get("missing_keys") or []), f"缺失键未记入 missing_keys：{auto_b}"
+        assert not (auto_b.get("skipped_keys") or []), f"缺失键不应混入 skipped_keys：{auto_b}"
+        _c, out_k1, _e = run_reg(["query", extra_k1, "/v", "v"])
+        _c, out_k2, _e = run_reg(["query", extra_k2, "/v", "v"])
+        assert "k1-a" in out_k1 and "k2-a" in out_k2, f"部分缺失恢复结果错误：{out_k1} / {out_k2}"
 
         # 5. 恢复历史
         append_history(test_cat, {"time": "selftest", "backup": b1["filename"], "result": "成功"})
@@ -2779,7 +2854,9 @@ def run_selftest() -> bool:
         print("自检失败：", repr(exc))
     finally:
         run_reg(["delete", test_key, "/f"])
-        for d in (test_dir, tun_dir):
+        run_reg(["delete", extra_k1, "/f"])
+        run_reg(["delete", extra_k2, "/f"])
+        for d in (test_dir, tun_dir, b_dir):
             shutil.rmtree(d, ignore_errors=True)
         # 清理自检过程中写进 tags.json / fine_tune.json 的测试键
         try:
